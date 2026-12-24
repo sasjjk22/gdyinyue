@@ -388,7 +388,7 @@ module.exports = {
   platform: "GD-网易云三线Pro",
   author: "自用",
   version: "1.0.3",
-  srcUrl: "https://fastly.jsdelivr.net/gh/sasjjk22/gdyinyue@main/gd-netease-v3.js",
+  srcUrl: "https://fastly.jsdelivr.net/gh/sasjjk22/gdyinyue@main/gd-netease-v2.js",
   primaryKey: ["id"],
   cacheControl: "no-cache",
   supportedSearchType: ["music", "album", "sheet", "lyric"],
