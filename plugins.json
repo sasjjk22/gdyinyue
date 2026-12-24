@@ -1,0 +1,9 @@
+{
+  "plugins": [
+    {
+      "name": "GD-网易云双线Pro",
+      "url": "https://你的托管域名/gd-netease-pro.js",
+      "version": "1.0.0"
+    }
+  ]
+}
