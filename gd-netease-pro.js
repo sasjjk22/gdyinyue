@@ -360,7 +360,7 @@ module.exports = {
   platform: "GD-网易云双线Pro",
   author: "自用",
   version: "1.0.0",
-  srcUrl: "https://你的托管域名/gd-netease-pro.js",
+  srcUrl: "https://fastly.jsdelivr.net/gh/sasjjk22/gdyinyue@main/gd-netease-pro.js",
   primaryKey: ["id"],
   supportedSearchType: ["music", "album", "sheet", "lyric"],
   userVariables: [
