@@ -1,27 +1,19 @@
 const axios = require("axios");
 const CryptoJS = require("crypto-js");
 
-// ================= 基础配置区 =================
-const ROUTE_ORDER = ["org", "xyz"];
+// 先走 GD国内版 org -> 再走 GD公共API xyz -> 全挂时走备用源 qijieya
+const ROUTE_ORDER = ["org", "xyz", "qijieya"];
 const SOURCE = "netease";
-
 const ORG_HOST = "music.gdstudio.org";
 const DEFAULT_ORG_VERSION = "2026.09.25";
-
-const QUALITY_MAP = {
-  low: "128",
-  standard: "320",
-  high: "740",
-  super: "999",
-};
-
+const QUALITY_MAP = { low: "128", standard: "320", high: "740", super: "999" };
+const LEVEL_MAP = { 128: "standard", 320: "exhigh", 740: "lossless", 999: "hires" };
 const TIMEOUT = 8000;
 const PLAYLIST_CACHE_TTL = 180 * 1000;
-// ============================================
 
 const NCM_HEADERS = {
   "User-Agent":
-    "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
   Referer: "https://music.163.com/",
   Origin: "https://music.163.com",
 };
@@ -55,9 +47,8 @@ function safeParseJson(data) {
   if (typeof data === "string") {
     const trimmed = data.trim();
     const jsonp = trimmed.match(/^\w+\(([\s\S]+)\);?$/);
-    const body = jsonp ? jsonp[1] : trimmed;
     try {
-      return JSON.parse(body);
+      return JSON.parse(jsonp ? jsonp[1] : trimmed);
     } catch (_) {
       return null;
     }
@@ -79,11 +70,8 @@ function formEncode(obj) {
     .join("&");
 }
 
-// ---------------- 自动提取国内版最新前端版本号 ----------------
 async function resolveOrgVersion(userConfigVer) {
-  if (userConfigVer && userConfigVer !== DEFAULT_ORG_VERSION) {
-    return userConfigVer;
-  }
+  if (userConfigVer && userConfigVer !== DEFAULT_ORG_VERSION) return userConfigVer;
   if (cachedOrgVersion && Date.now() - cachedOrgVersionTs < 3600 * 1000) {
     return cachedOrgVersion;
   }
@@ -97,8 +85,6 @@ async function resolveOrgVersion(userConfigVer) {
       html.match(/version["'\s:=]+(20\d{2}\.\d{1,2}\.\d{1,2})/i) ||
       html.match(/[?&]v=(20\d{2}\.\d{1,2}\.\d{1,2})/i) ||
       html.match(/\b(20\d{2}\.\d{2}\.\d{2})\b/);
-
-    // 若版本号写在引用的本地 JS 文件里，再抓一次主 JS
     if (!m) {
       const jsRef = html.match(/src=["']([^"']*?(?:music|app|main|index)[^"']*\.js[^"']*)["']/i);
       if (jsRef && jsRef[1]) {
@@ -115,7 +101,6 @@ async function resolveOrgVersion(userConfigVer) {
           jsText.match(/\b(20\d{2}\.\d{2}\.\d{2})\b/);
       }
     }
-
     if (m && m[1]) {
       cachedOrgVersion = m[1];
       cachedOrgVersionTs = Date.now();
@@ -125,7 +110,6 @@ async function resolveOrgVersion(userConfigVer) {
   return userConfigVer || DEFAULT_ORG_VERSION;
 }
 
-// ---------------- GD 双线签名与请求 ----------------
 async function syncOrgTimeOffset() {
   const res = await axios.get(`https://${ORG_HOST}/time`, {
     timeout: TIMEOUT,
@@ -136,9 +120,7 @@ async function syncOrgTimeOffset() {
     },
   });
   const serverTs = parseInt(String(res.data).trim(), 10);
-  if (Number.isNaN(serverTs)) {
-    throw new Error(`/time 返回异常: ${String(res.data).slice(0, 60)}`);
-  }
+  if (Number.isNaN(serverTs)) throw new Error("/time 返回异常");
   orgTimeOffset = serverTs - Math.floor(Date.now() / 1000);
   return serverTs;
 }
@@ -148,10 +130,8 @@ async function makeOrgSign(payload, orgVersion) {
     orgTimeOffset !== null
       ? Math.floor(Date.now() / 1000) + orgTimeOffset
       : await syncOrgTimeOffset();
-
   const timePrefix = String(ts).slice(0, 9);
-  const versionText = normalizeVersion(orgVersion);
-  const raw = `${timePrefix}|${ORG_HOST}|${versionText}|${encodeURIComponent(
+  const raw = `${timePrefix}|${ORG_HOST}|${normalizeVersion(orgVersion)}|${encodeURIComponent(
     String(payload)
   )}`;
   return CryptoJS.MD5(raw).toString().slice(-8).toUpperCase();
@@ -164,20 +144,14 @@ async function callOrgRoute(params, signPayload, orgVersion) {
     "User-Agent": NCM_HEADERS["User-Agent"],
     Origin: `https://${ORG_HOST}`,
     Referer: `https://${ORG_HOST}/`,
+    "X-Requested-With": "XMLHttpRequest",
+    Accept: "application/json, text/javascript, */*; q=0.01",
   };
-
   try {
-    const res = await axios.post(
-      `https://${ORG_HOST}/api.php`,
-      formEncode(fullParams),
-      {
-        timeout: TIMEOUT,
-        headers: {
-          ...headers,
-          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-        },
-      }
-    );
+    const res = await axios.post(`https://${ORG_HOST}/api.php`, formEncode(fullParams), {
+      timeout: TIMEOUT,
+      headers: { ...headers, "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8" },
+    });
     const parsed = safeParseJson(res.data);
     if (parsed) return parsed;
   } catch (_) {}
@@ -188,9 +162,7 @@ async function callOrgRoute(params, signPayload, orgVersion) {
     headers,
   });
   const parsed = safeParseJson(res.data);
-  if (!parsed) {
-    throw new Error(`org响应非JSON: ${String(res.data).slice(0, 80)}`);
-  }
+  if (!parsed) throw new Error("org响应非JSON");
   return parsed;
 }
 
@@ -200,20 +172,45 @@ async function callXyzRoute(params) {
     timeout: TIMEOUT,
     headers: {
       "User-Agent": NCM_HEADERS["User-Agent"],
+      Origin: "https://music.gdstudio.xyz",
+      Referer: "https://music.gdstudio.xyz/",
+      "X-Requested-With": "XMLHttpRequest",
+      Accept: "application/json, text/javascript, */*; q=0.01",
     },
   });
   const parsed = safeParseJson(res.data);
-  if (!parsed) {
-    throw new Error(`xyz响应非JSON: ${String(res.data).slice(0, 80)}`);
-  }
+  if (!parsed) throw new Error("xyz响应非JSON");
   return parsed;
 }
 
-// ---------------- 30秒试听检测 ----------------
-async function isTrialAudio(url, br, gdSize, standardDuration) {
+async function callQijieyaRoute(songId, br) {
+  const level = LEVEL_MAP[br] || "exhigh";
+  const res = await axios.get("https://163api.qijieya.cn/song/url/v1", {
+    params: { id: songId, level },
+    timeout: TIMEOUT,
+    headers: { "User-Agent": NCM_HEADERS["User-Agent"], Cookie: "os=pc" },
+  });
+  const item = res.data && Array.isArray(res.data.data) ? res.data.data[0] : null;
+  if (!item || !item.url) throw new Error("qijieya 未返回播放地址");
+  return {
+    url: item.url,
+    br: item.br ? Math.round(item.br / 1000) : Number(br),
+    size: item.size || 0,
+    actualDurationSec: item.time ? Math.round(item.time / 1000) : 0,
+  };
+}
+
+async function isTrialAudio(url, br, gdSize, standardDuration, actualDurationSec) {
   if (!url) return true;
   if (/(\/trial\/|audition)/i.test(url)) return true;
-  if (!standardDuration || standardDuration < 70) return false;
+  if (!standardDuration || standardDuration < 75) return false;
+  if (
+    actualDurationSec > 0 &&
+    actualDurationSec < 45 &&
+    actualDurationSec < standardDuration * 0.45
+  ) {
+    return true;
+  }
 
   let contentBytes = 0;
   try {
@@ -228,29 +225,22 @@ async function isTrialAudio(url, br, gdSize, standardDuration) {
     if (rawSize > 100000) contentBytes = rawSize;
     else if (rawSize > 0 && rawSize < 50000) contentBytes = rawSize * 1024;
   }
-
   if (contentBytes <= 0) return false;
 
   const bitrate = Number(br) > 0 ? Number(br) : 320;
-  if (bitrate > 320) {
-    return contentBytes < 1.2 * 1024 * 1024;
-  }
-
-  const estimatedDuration = (contentBytes * 8) / (bitrate * 1000);
-  return estimatedDuration < 45 && estimatedDuration < standardDuration * 0.45;
+  if (bitrate > 320) return contentBytes < 1.2 * 1024 * 1024;
+  const est = (contentBytes * 8) / (bitrate * 1000);
+  return est < 45 && est < standardDuration * 0.45;
 }
 
-// ---------------- 网易云官方数据适配 ----------------
 function mapNcmSong(song) {
   const artists = song.ar || song.artists || [];
   const album = song.al || song.album || {};
   const dtMs = song.dt || song.duration || 0;
-
   return {
     id: String(song.id),
     title: song.name || "未知歌曲",
-    artist:
-      artists.map((a) => a.name).filter(Boolean).join(" / ") || "未知歌手",
+    artist: artists.map((a) => a.name).filter(Boolean).join(" / ") || "未知歌手",
     album: album.name || "",
     artwork: toHttps(album.picUrl || ""),
     duration: dtMs > 0 ? Math.round(dtMs / 1000) : undefined,
@@ -265,7 +255,6 @@ function classifyAndFilterSongs(songs, query = "") {
   const vars = getUserVars();
   const mode = String(vars.nonOriginalMode || "1").trim();
   const hideLive = String(vars.hideLive || "0").trim() === "1";
-
   if (mode === "0" && !hideLive) return songs;
 
   const qLower = String(query || "").toLowerCase();
@@ -288,33 +277,23 @@ function classifyAndFilterSongs(songs, query = "") {
     if (!isNonOriginal) score += 1;
     if (isLiveByTitle) score -= 1;
     if (isNonOriginal) score -= 3;
-
     scored.push({ item, score });
   }
-
-  if (mode === "1") {
-    scored.sort((a, b) => b.score - a.score);
-  }
+  if (mode === "1") scored.sort((a, b) => b.score - a.score);
   return scored.map((s) => s.item);
 }
 
 async function fetchNcmSongsByIds(ids) {
   if (!ids || ids.length === 0) return [];
-  const batchSize = 100;
   const allSongs = [];
-
-  for (let i = 0; i < ids.length; i += batchSize) {
-    const chunk = ids.slice(i, i + batchSize);
-    const cParam = JSON.stringify(chunk.map((id) => ({ id: Number(id) })));
+  for (let i = 0; i < ids.length; i += 100) {
+    const cParam = JSON.stringify(ids.slice(i, i + 100).map((id) => ({ id: Number(id) })));
     const res = await axios.post(
       "https://music.163.com/api/v3/song/detail",
       formEncode({ c: cParam }),
       {
         timeout: 12000,
-        headers: {
-          ...NCM_HEADERS,
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
+        headers: { ...NCM_HEADERS, "Content-Type": "application/x-www-form-urlencoded" },
       }
     );
     if (res.data && Array.isArray(res.data.songs)) {
@@ -326,9 +305,7 @@ async function fetchNcmSongsByIds(ids) {
 
 async function fetchPlaylistDetailAll(playlistId) {
   const cached = playlistCache.get(String(playlistId));
-  if (cached && Date.now() - cached.ts < PLAYLIST_CACHE_TTL) {
-    return cached.data;
-  }
+  if (cached && Date.now() - cached.ts < PLAYLIST_CACHE_TTL) return cached.data;
 
   let playlist = null;
   try {
@@ -337,36 +314,23 @@ async function fetchPlaylistDetailAll(playlistId) {
       formEncode({ id: String(playlistId), n: "100000", s: "8" }),
       {
         timeout: 12000,
-        headers: {
-          ...NCM_HEADERS,
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
+        headers: { ...NCM_HEADERS, "Content-Type": "application/x-www-form-urlencoded" },
       }
     );
-    if (res.data && res.data.code === 200 && res.data.playlist) {
-      playlist = res.data.playlist;
-    }
+    if (res.data && res.data.code === 200 && res.data.playlist) playlist = res.data.playlist;
   } catch (_) {}
 
   if (!playlist) {
     const res = await axios.get(
-      `https://music.163.com/api/v6/playlist/detail?id=${encodeURIComponent(
-        playlistId
-      )}&n=100000`,
+      `https://music.163.com/api/v6/playlist/detail?id=${encodeURIComponent(playlistId)}&n=100000`,
       { timeout: 12000, headers: NCM_HEADERS }
     );
-    if (res.data && res.data.code === 200 && res.data.playlist) {
-      playlist = res.data.playlist;
-    }
+    if (res.data && res.data.code === 200 && res.data.playlist) playlist = res.data.playlist;
   }
-
   if (!playlist) throw new Error("未获取到歌单或榜单详情");
 
-  const trackIds = Array.isArray(playlist.trackIds)
-    ? playlist.trackIds.map((t) => t.id)
-    : [];
+  const trackIds = Array.isArray(playlist.trackIds) ? playlist.trackIds.map((t) => t.id) : [];
   const rawTracks = Array.isArray(playlist.tracks) ? playlist.tracks : [];
-
   const musicList =
     trackIds.length > rawTracks.length
       ? await fetchNcmSongsByIds(trackIds)
@@ -383,7 +347,6 @@ async function fetchPlaylistDetailAll(playlistId) {
     },
     musicList,
   };
-
   playlistCache.set(String(playlistId), { ts: Date.now(), data: result });
   return result;
 }
@@ -392,7 +355,6 @@ async function resolvePlaylistId(urlLike) {
   const input = String(urlLike || "").trim();
   if (!input) return null;
   if (/^\d+$/.test(input)) return input;
-
   let m = input.match(/[?&#]id=(\d+)/) || input.match(/playlist\/(\d+)/);
   if (m) return m[1];
 
@@ -406,15 +368,13 @@ async function resolvePlaylistId(urlLike) {
       });
       const finalUrl =
         (res.request &&
-          (res.request.responseURL ||
-            (res.request.res && res.request.res.responseUrl))) ||
+          (res.request.responseURL || (res.request.res && res.request.res.responseUrl))) ||
         (res.headers && res.headers.location) ||
         "";
       m = finalUrl.match(/[?&#]id=(\d+)/) || finalUrl.match(/playlist\/(\d+)/);
       if (m) return m[1];
     } catch (err) {
-      const loc =
-        err.response && err.response.headers && err.response.headers.location;
+      const loc = err.response && err.response.headers && err.response.headers.location;
       if (loc) {
         m = loc.match(/[?&#]id=(\d+)/) || loc.match(/playlist\/(\d+)/);
         if (m) return m[1];
@@ -424,73 +384,50 @@ async function resolvePlaylistId(urlLike) {
   return null;
 }
 
-// ---------------- 插件主体导出 ----------------
 module.exports = {
-  platform: "GD-网易云双线Pro",
+  platform: "GD-网易云三线Pro",
   author: "自用",
-  version: "1.0.2",
-  srcUrl: "https://fastly.jsdelivr.net/gh/sasjjk22/gdyinyue@main/gd-netease-v2.js",
+  version: "1.0.3",
+  srcUrl: "https://fastly.jsdelivr.net/gh/sasjjk22/gdyinyue@main/gd-netease-v3.js",
   primaryKey: ["id"],
+  cacheControl: "no-cache",
   supportedSearchType: ["music", "album", "sheet", "lyric"],
   userVariables: [
-    {
-      key: "nonOriginalMode",
-      name: "非原唱过滤模式",
-      hint: "1=原唱置顶(默认), 2=直接隐藏翻唱/DJ/伴奏, 0=关闭",
-    },
-    {
-      key: "hideLive",
-      name: "是否隐藏Live现场版",
-      hint: "0=保留(默认), 1=隐藏Live版",
-    },
-    {
-      key: "blockTrial",
-      name: "是否拦截30秒试听",
-      hint: "1=拦截并自动换线(默认), 0=不拦截",
-    },
-    {
-      key: "orgVersion",
-      name: "GD国内版版本号",
-      hint: "留空自动抓取最新版本号，失效时可手动填写如 2026.09.25",
-    },
+    { key: "nonOriginalMode", name: "非原唱过滤模式", hint: "1=原唱置顶(默认), 2=隐藏非原唱, 0=关闭" },
+    { key: "hideLive", name: "是否隐藏Live现场版", hint: "0=保留(默认), 1=隐藏Live版" },
+    { key: "blockTrial", name: "是否拦截30秒试听", hint: "1=拦截并换线(默认), 0=不拦截" },
+    { key: "orgVersion", name: "GD国内版版本号", hint: "留空自动抓取，失效时可手填如 2026.09.25" },
   ],
   hints: {
     importMusicSheet: [
       "支持直接粘贴网易云音乐 App 歌单分享全文（含 163cn.tv 短链）",
-      "支持网页版链接，如 https://music.163.com/playlist?id=3778678",
-      "支持直接输入纯数字歌单 ID",
+      "支持网页版链接或纯数字歌单 ID",
     ],
   },
 
   async search(query, page, type) {
     const limit = 20;
-    const offset = (page - 1) * limit;
-    const typeMap = { music: 1, lyric: 1, album: 10, sheet: 1000 };
-    const ncmType = typeMap[type];
+    const ncmType = { music: 1, lyric: 1, album: 10, sheet: 1000 }[type];
     if (!ncmType) return { isEnd: true, data: [] };
 
     const res = await axios.post(
       "https://music.163.com/api/cloudsearch/pc",
-      formEncode({ s: query, type: ncmType, limit, offset, total: "true" }),
+      formEncode({ s: query, type: ncmType, limit, offset: (page - 1) * limit, total: "true" }),
       {
         timeout: TIMEOUT,
-        headers: {
-          ...NCM_HEADERS,
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
+        headers: { ...NCM_HEADERS, "Content-Type": "application/x-www-form-urlencoded" },
       }
     );
-
     const result = (res.data && res.data.result) || {};
 
     if (type === "music" || type === "lyric") {
       const rawSongs = Array.isArray(result.songs) ? result.songs : [];
       const mapped = rawSongs.map(mapNcmSong);
-      const data =
-        type === "music" ? classifyAndFilterSongs(mapped, query) : mapped;
-      return { isEnd: rawSongs.length < limit, data };
+      return {
+        isEnd: rawSongs.length < limit,
+        data: type === "music" ? classifyAndFilterSongs(mapped, query) : mapped,
+      };
     }
-
     if (type === "album") {
       const rawAlbums = Array.isArray(result.albums) ? result.albums : [];
       return {
@@ -504,7 +441,6 @@ module.exports = {
         })),
       };
     }
-
     if (type === "sheet") {
       const rawSheets = Array.isArray(result.playlists) ? result.playlists : [];
       return {
@@ -520,66 +456,48 @@ module.exports = {
         })),
       };
     }
-
     return { isEnd: true, data: [] };
   },
 
   async getMediaSource(musicItem, quality) {
     const vars = getUserVars();
-    const orgVersion = await resolveOrgVersion(
-      String(vars.orgVersion || "").trim()
-    );
+    const orgVersion = await resolveOrgVersion(String(vars.orgVersion || "").trim());
     const blockTrial = String(vars.blockTrial || "1").trim() !== "0";
     const targetBr = QUALITY_MAP[quality] || "320";
-    const brCandidates =
-      targetBr === "999" || targetBr === "740" ? [targetBr, "320"] : [targetBr];
+    const brCandidates = targetBr === "999" || targetBr === "740" ? [targetBr, "320"] : [targetBr];
 
     let standardDuration = musicItem.duration;
     if (!standardDuration && blockTrial) {
       try {
         const songs = await fetchNcmSongsByIds([musicItem.id]);
-        if (songs[0] && songs[0].duration) {
-          standardDuration = songs[0].duration;
-        }
+        if (songs[0] && songs[0].duration) standardDuration = songs[0].duration;
       } catch (_) {}
     }
 
     const errors = [];
     for (const br of brCandidates) {
-      const params = {
-        types: "url",
-        source: musicItem.gdSource || SOURCE,
-        id: musicItem.id,
-        br,
-      };
-
+      const params = { types: "url", source: musicItem.gdSource || SOURCE, id: musicItem.id, br };
       for (const route of ROUTE_ORDER) {
         try {
-          const data =
-            route === "org"
-              ? await callOrgRoute(params, musicItem.id, orgVersion)
-              : await callXyzRoute(params);
+          let data;
+          if (route === "org") data = await callOrgRoute(params, musicItem.id, orgVersion);
+          else if (route === "xyz") data = await callXyzRoute(params);
+          else data = await callQijieyaRoute(musicItem.id, br);
 
           if (!data || !data.url || Number(data.br) === -1) {
             throw new Error(`返回空URL(br=${data && data.br})`);
           }
-
-          const audioUrl = String(data.url).startsWith("//")
-            ? "https:" + data.url
-            : String(data.url);
-
+          const audioUrl = toHttps(String(data.url));
           if (blockTrial) {
             const trial = await isTrialAudio(
               audioUrl,
               data.br,
               data.size,
-              standardDuration
+              standardDuration,
+              data.actualDurationSec || 0
             );
-            if (trial) {
-              throw new Error("检测到30秒试听片段");
-            }
+            if (trial) throw new Error("检测到30秒试听片段");
           }
-
           return { url: audioUrl };
         } catch (err) {
           errors.push(`[${route}/${br}] ${err.message || err}`);
@@ -587,7 +505,6 @@ module.exports = {
         }
       }
     }
-
     throw new Error(`播放解析失败: ${errors.join(" ; ")}`);
   },
 
@@ -606,30 +523,19 @@ module.exports = {
     } catch (_) {}
 
     const vars = getUserVars();
-    const orgVersion = await resolveOrgVersion(
-      String(vars.orgVersion || "").trim()
-    );
-    const params = {
-      types: "lyric",
-      source: musicItem.gdSource || SOURCE,
-      id: lyricId,
-    };
-
-    for (const route of ROUTE_ORDER) {
+    const orgVersion = await resolveOrgVersion(String(vars.orgVersion || "").trim());
+    const params = { types: "lyric", source: musicItem.gdSource || SOURCE, id: lyricId };
+    for (const route of ["org", "xyz"]) {
       try {
         const data =
           route === "org"
             ? await callOrgRoute(params, lyricId, orgVersion)
             : await callXyzRoute(params);
         if (data && (data.lyric || data.tlyric)) {
-          return {
-            rawLrc: data.lyric || "",
-            translation: data.tlyric || "",
-          };
+          return { rawLrc: data.lyric || "", translation: data.tlyric || "" };
         }
       } catch (_) {}
     }
-
     return null;
   },
 
@@ -639,10 +545,8 @@ module.exports = {
       headers: NCM_HEADERS,
     });
     const list = (res.data && res.data.list) || [];
-
     const official = [];
     const globalAndGenre = [];
-
     for (const item of list) {
       const mapped = {
         id: String(item.id),
@@ -655,34 +559,29 @@ module.exports = {
       if (item.ToplistType) official.push(mapped);
       else globalAndGenre.push(mapped);
     }
-
     const groups = [];
     if (official.length) groups.push({ title: "云音乐官方榜", data: official });
-    if (globalAndGenre.length) {
-      groups.push({ title: "分类与全球榜", data: globalAndGenre });
-    }
+    if (globalAndGenre.length) groups.push({ title: "分类与全球榜", data: globalAndGenre });
     return groups;
   },
 
   async getTopListDetail(topListItem, page = 1) {
-    const pageSize = 50;
     const detail = await fetchPlaylistDetailAll(topListItem.id);
-    const start = (page - 1) * pageSize;
+    const start = (page - 1) * 50;
     return {
-      isEnd: start + pageSize >= detail.musicList.length,
+      isEnd: start + 50 >= detail.musicList.length,
       topListItem: detail.sheetItem,
-      musicList: detail.musicList.slice(start, start + pageSize),
+      musicList: detail.musicList.slice(start, start + 50),
     };
   },
 
   async getMusicSheetInfo(sheetItem, page = 1) {
-    const pageSize = 50;
     const detail = await fetchPlaylistDetailAll(sheetItem.id);
-    const start = (page - 1) * pageSize;
+    const start = (page - 1) * 50;
     return {
-      isEnd: start + pageSize >= detail.musicList.length,
+      isEnd: start + 50 >= detail.musicList.length,
       sheetItem: detail.sheetItem,
-      musicList: detail.musicList.slice(start, start + pageSize),
+      musicList: detail.musicList.slice(start, start + 50),
     };
   },
 
@@ -707,9 +606,7 @@ module.exports = {
 
   async importMusicSheet(urlLike) {
     const playlistId = await resolvePlaylistId(urlLike);
-    if (!playlistId) {
-      throw new Error("无法从输入中识别出网易云歌单 ID，请检查链接格式");
-    }
+    if (!playlistId) throw new Error("无法从输入中识别出网易云歌单 ID，请检查链接格式");
     const detail = await fetchPlaylistDetailAll(playlistId);
     return detail.musicList;
   },
