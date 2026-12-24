@@ -2,7 +2,6 @@ const axios = require("axios");
 const CryptoJS = require("crypto-js");
 
 // ================= 基础配置区 =================
-// 路线顺序：先走国内版 org，失败或检测到试听再走公共 API xyz
 const ROUTE_ORDER = ["org", "xyz"];
 const SOURCE = "netease";
 
@@ -12,12 +11,12 @@ const DEFAULT_ORG_VERSION = "2026.09.25";
 const QUALITY_MAP = {
   low: "128",
   standard: "320",
-  high: "740", // 16bit 无损
-  super: "999", // 24bit 无损
+  high: "740",
+  super: "999",
 };
 
 const TIMEOUT = 8000;
-const PLAYLIST_CACHE_TTL = 180 * 1000; // 榜单/歌单内存缓存 3 分钟
+const PLAYLIST_CACHE_TTL = 180 * 1000;
 // ============================================
 
 const NCM_HEADERS = {
@@ -27,12 +26,13 @@ const NCM_HEADERS = {
   Origin: "https://music.163.com",
 };
 
-// 常见非原唱关键词（如果用户搜索词里主动包含该词，则不做惩罚/过滤）
 const NON_ORIGINAL_RE =
   /(翻唱|\bcover\b|dj版?|remix|伴奏|instrumental|消音|卡拉ok|karaoke|变速|0\.8x|0\.9x|1\.2x|加速版|降速版|片段|铃声|高潮版|戏腔版|女声版|男声版|吉他版|钢琴版|唢呐版|二胡版|古筝版)/i;
 const LIVE_RE = /(\blive\b|现场版?|演唱会)/i;
 
 let orgTimeOffset = null;
+let cachedOrgVersion = null;
+let cachedOrgVersionTs = 0;
 const playlistCache = new Map();
 
 function getUserVars() {
@@ -46,7 +46,23 @@ function getUserVars() {
 
 function toHttps(url) {
   if (!url || typeof url !== "string") return "";
+  if (url.startsWith("//")) return "https:" + url;
   return url.replace(/^http:\/\//i, "https://");
+}
+
+function safeParseJson(data) {
+  if (typeof data === "object" && data !== null) return data;
+  if (typeof data === "string") {
+    const trimmed = data.trim();
+    const jsonp = trimmed.match(/^\w+\(([\s\S]+)\);?$/);
+    const body = jsonp ? jsonp[1] : trimmed;
+    try {
+      return JSON.parse(body);
+    } catch (_) {
+      return null;
+    }
+  }
+  return null;
 }
 
 function normalizeVersion(ver) {
@@ -63,23 +79,48 @@ function formEncode(obj) {
     .join("&");
 }
 
-// ---------------- GD 双线签名与请求 ----------------
-async function syncOrgTimeOffset() {
+// ---------------- 自动获取国内版最新前端版本号 ----------------
+async function resolveOrgVersion(userConfigVer) {
+  if (userConfigVer && userConfigVer !== DEFAULT_ORG_VERSION) {
+    return userConfigVer;
+  }
+  if (cachedOrgVersion && Date.now() - cachedOrgVersionTs < 3600 * 1000) {
+    return cachedOrgVersion;
+  }
   try {
-    const res = await axios.get(`https://${ORG_HOST}/time`, {
-      timeout: TIMEOUT,
-      headers: {
-        Origin: `https://${ORG_HOST}`,
-        Referer: `https://${ORG_HOST}/`,
-      },
+    const res = await axios.get(`https://${ORG_HOST}/`, {
+      timeout: 5000,
+      headers: { "User-Agent": NCM_HEADERS["User-Agent"] },
     });
-    const serverTs = parseInt(String(res.data).trim(), 10);
-    if (!Number.isNaN(serverTs)) {
-      orgTimeOffset = serverTs - Math.floor(Date.now() / 1000);
-      return serverTs;
+    const html = typeof res.data === "string" ? res.data : "";
+    const m =
+      html.match(/version["'\s:=]+(20\d{2}\.\d{1,2}\.\d{1,2})/i) ||
+      html.match(/\b(20\d{2}\.\d{2}\.\d{2})\b/);
+    if (m && m[1]) {
+      cachedOrgVersion = m[1];
+      cachedOrgVersionTs = Date.now();
+      return cachedOrgVersion;
     }
   } catch (_) {}
-  return Math.floor(Date.now() / 1000);
+  return userConfigVer || DEFAULT_ORG_VERSION;
+}
+
+// ---------------- GD 双线签名与请求 ----------------
+async function syncOrgTimeOffset() {
+  const res = await axios.get(`https://${ORG_HOST}/time`, {
+    timeout: TIMEOUT,
+    headers: {
+      "User-Agent": NCM_HEADERS["User-Agent"],
+      Origin: `https://${ORG_HOST}`,
+      Referer: `https://${ORG_HOST}/`,
+    },
+  });
+  const serverTs = parseInt(String(res.data).trim(), 10);
+  if (Number.isNaN(serverTs)) {
+    throw new Error(`/time 返回异常: ${String(res.data).slice(0, 60)}`);
+  }
+  orgTimeOffset = serverTs - Math.floor(Date.now() / 1000);
+  return serverTs;
 }
 
 async function makeOrgSign(payload, orgVersion) {
@@ -98,16 +139,40 @@ async function makeOrgSign(payload, orgVersion) {
 
 async function callOrgRoute(params, signPayload, orgVersion) {
   const s = await makeOrgSign(signPayload, orgVersion);
+  const fullParams = { ...params, s };
+  const headers = {
+    "User-Agent": NCM_HEADERS["User-Agent"],
+    Origin: `https://${ORG_HOST}`,
+    Referer: `https://${ORG_HOST}/`,
+  };
+
+  // 先试 POST 表单，再试 GET（兼容不同时期服务端配置）
+  try {
+    const res = await axios.post(
+      `https://${ORG_HOST}/api.php`,
+      formEncode(fullParams),
+      {
+        timeout: TIMEOUT,
+        headers: {
+          ...headers,
+          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        },
+      }
+    );
+    const parsed = safeParseJson(res.data);
+    if (parsed) return parsed;
+  } catch (_) {}
+
   const res = await axios.get(`https://${ORG_HOST}/api.php`, {
-    params: { ...params, s },
+    params: fullParams,
     timeout: TIMEOUT,
-    headers: {
-      "User-Agent": NCM_HEADERS["User-Agent"],
-      Origin: `https://${ORG_HOST}`,
-      Referer: `https://${ORG_HOST}/`,
-    },
+    headers,
   });
-  return res.data;
+  const parsed = safeParseJson(res.data);
+  if (!parsed) {
+    throw new Error(`org响应非JSON: ${String(res.data).slice(0, 80)}`);
+  }
+  return parsed;
 }
 
 async function callXyzRoute(params) {
@@ -118,27 +183,28 @@ async function callXyzRoute(params) {
       "User-Agent": NCM_HEADERS["User-Agent"],
     },
   });
-  return res.data;
+  const parsed = safeParseJson(res.data);
+  if (!parsed) {
+    throw new Error(`xyz响应非JSON: ${String(res.data).slice(0, 80)}`);
+  }
+  return parsed;
 }
 
 // ---------------- 30秒试听检测 ----------------
 async function isTrialAudio(url, br, gdSize, standardDuration) {
   if (!url) return true;
-  if (/(\/trial\/|audition|preview)/i.test(url)) return true;
-
-  // 若未知标准时长或歌曲本身就很短（如前奏/间奏 < 70秒），不做试听误杀
+  if (/(\/trial\/|audition)/i.test(url)) return true;
   if (!standardDuration || standardDuration < 70) return false;
 
   let contentBytes = 0;
   try {
     const headRes = await axios.head(url, {
-      timeout: 3500,
+      timeout: 3000,
       headers: { "User-Agent": NCM_HEADERS["User-Agent"] },
     });
     const len = parseInt(headRes.headers["content-length"] || "0", 10);
     if (len > 0) contentBytes = len;
   } catch (_) {
-    // 部分 CDN 不支持 HEAD，降级参考 GD 返回的 size（常见为字节或 KB）
     const rawSize = Number(gdSize) || 0;
     if (rawSize > 100000) contentBytes = rawSize;
     else if (rawSize > 0 && rawSize < 50000) contentBytes = rawSize * 1024;
@@ -148,15 +214,11 @@ async function isTrialAudio(url, br, gdSize, standardDuration) {
 
   const bitrate = Number(br) > 0 ? Number(br) : 320;
   if (bitrate > 320) {
-    // 无损档位：标准时长>70s 但文件小于 1.2MB，判定为试听/异常片段
     return contentBytes < 1.2 * 1024 * 1024;
   }
 
   const estimatedDuration = (contentBytes * 8) / (bitrate * 1000);
-  // 估算时长不足 45 秒且不到官方标准时长的 45%，判定为 30 秒试听
-  return (
-    estimatedDuration < 45 && estimatedDuration < standardDuration * 0.45
-  );
+  return estimatedDuration < 45 && estimatedDuration < standardDuration * 0.45;
 }
 
 // ---------------- 网易云官方数据适配 ----------------
@@ -175,7 +237,6 @@ function mapNcmSong(song) {
     duration: dtMs > 0 ? Math.round(dtMs / 1000) : undefined,
     gdSource: SOURCE,
     lyricId: String(song.id),
-    // 保留用于非原唱判定的辅助元数据
     _originCoverType: song.originCoverType ?? 0,
     _subTitle: [...(song.alia || []), ...(song.tns || [])].join(" "),
   };
@@ -183,12 +244,10 @@ function mapNcmSong(song) {
 
 function classifyAndFilterSongs(songs, query = "") {
   const vars = getUserVars();
-  const mode = String(vars.nonOriginalMode || "1").trim(); // 0=关闭, 1=原唱置顶, 2=隐藏非原唱
+  const mode = String(vars.nonOriginalMode || "1").trim();
   const hideLive = String(vars.hideLive || "0").trim() === "1";
 
-  if (mode === "0" && !hideLive) {
-    return songs;
-  }
+  if (mode === "0" && !hideLive) return songs;
 
   const qLower = String(query || "").toLowerCase();
   const userWantsLive = LIVE_RE.test(qLower);
@@ -200,14 +259,13 @@ function classifyAndFilterSongs(songs, query = "") {
     const isCoverByMeta = item._originCoverType === 2;
     const isVariantByTitle = !userWantsVariant && NON_ORIGINAL_RE.test(fullText);
     const isLiveByTitle = !userWantsLive && LIVE_RE.test(fullText);
-
     const isNonOriginal = isCoverByMeta || isVariantByTitle;
 
     if (hideLive && isLiveByTitle) continue;
     if (mode === "2" && isNonOriginal) continue;
 
     let score = 0;
-    if (item._originCoverType === 1) score += 2; // 官方标记原曲
+    if (item._originCoverType === 1) score += 2;
     if (!isNonOriginal) score += 1;
     if (isLiveByTitle) score -= 1;
     if (isNonOriginal) score -= 3;
@@ -218,7 +276,6 @@ function classifyAndFilterSongs(songs, query = "") {
   if (mode === "1") {
     scored.sort((a, b) => b.score - a.score);
   }
-
   return scored.map((s) => s.item);
 }
 
@@ -284,22 +341,17 @@ async function fetchPlaylistDetailAll(playlistId) {
     }
   }
 
-  if (!playlist) {
-    throw new Error("未获取到歌单或榜单详情");
-  }
+  if (!playlist) throw new Error("未获取到歌单或榜单详情");
 
   const trackIds = Array.isArray(playlist.trackIds)
     ? playlist.trackIds.map((t) => t.id)
     : [];
   const rawTracks = Array.isArray(playlist.tracks) ? playlist.tracks : [];
 
-  // 如果 tracks 完整则直接用，若被网易云截断则按 trackIds 分批拉全
-  let musicList;
-  if (trackIds.length > rawTracks.length) {
-    musicList = await fetchNcmSongsByIds(trackIds);
-  } else {
-    musicList = rawTracks.map(mapNcmSong);
-  }
+  const musicList =
+    trackIds.length > rawTracks.length
+      ? await fetchNcmSongsByIds(trackIds)
+      : rawTracks.map(mapNcmSong);
 
   const result = {
     sheetItem: {
@@ -320,13 +372,11 @@ async function fetchPlaylistDetailAll(playlistId) {
 async function resolvePlaylistId(urlLike) {
   const input = String(urlLike || "").trim();
   if (!input) return null;
-
   if (/^\d+$/.test(input)) return input;
 
   let m = input.match(/[?&#]id=(\d+)/) || input.match(/playlist\/(\d+)/);
   if (m) return m[1];
 
-  // 解析网易云分享文本里的短链接（如 https://163cn.tv/xxxx）
   const urlMatch = input.match(/https?:\/\/[^\s"'<>]+/i);
   if (urlMatch) {
     try {
@@ -336,16 +386,16 @@ async function resolvePlaylistId(urlLike) {
         headers: { "User-Agent": NCM_HEADERS["User-Agent"] },
       });
       const finalUrl =
-        (res.request && (res.request.responseURL || (res.request.res && res.request.res.responseUrl))) ||
+        (res.request &&
+          (res.request.responseURL ||
+            (res.request.res && res.request.res.responseUrl))) ||
         (res.headers && res.headers.location) ||
         "";
       m = finalUrl.match(/[?&#]id=(\d+)/) || finalUrl.match(/playlist\/(\d+)/);
       if (m) return m[1];
     } catch (err) {
       const loc =
-        err.response &&
-        err.response.headers &&
-        err.response.headers.location;
+        err.response && err.response.headers && err.response.headers.location;
       if (loc) {
         m = loc.match(/[?&#]id=(\d+)/) || loc.match(/playlist\/(\d+)/);
         if (m) return m[1];
@@ -359,7 +409,7 @@ async function resolvePlaylistId(urlLike) {
 module.exports = {
   platform: "GD-网易云双线Pro",
   author: "自用",
-  version: "1.0.0",
+  version: "1.0.1",
   srcUrl: "https://fastly.jsdelivr.net/gh/sasjjk22/gdyinyue@main/gd-netease-pro.js",
   primaryKey: ["id"],
   supportedSearchType: ["music", "album", "sheet", "lyric"],
@@ -382,7 +432,7 @@ module.exports = {
     {
       key: "orgVersion",
       name: "GD国内版版本号",
-      hint: `默认 ${DEFAULT_ORG_VERSION}（仅国内版签名失效时更新）`,
+      hint: "留空自动抓取最新版本号，失效时可手动填写如 2026.09.25",
     },
   ],
   hints: {
@@ -393,28 +443,16 @@ module.exports = {
     ],
   },
 
-  // 1. 搜索（支持歌曲、专辑、歌单、歌词匹配）
   async search(query, page, type) {
     const limit = 20;
     const offset = (page - 1) * limit;
-    const typeMap = {
-      music: 1,
-      lyric: 1, // 场景A：搜歌匹配歌词
-      album: 10,
-      sheet: 1000,
-    };
+    const typeMap = { music: 1, lyric: 1, album: 10, sheet: 1000 };
     const ncmType = typeMap[type];
     if (!ncmType) return { isEnd: true, data: [] };
 
     const res = await axios.post(
       "https://music.163.com/api/cloudsearch/pc",
-      formEncode({
-        s: query,
-        type: ncmType,
-        limit,
-        offset,
-        total: "true",
-      }),
+      formEncode({ s: query, type: ncmType, limit, offset, total: "true" }),
       {
         timeout: TIMEOUT,
         headers: {
@@ -431,10 +469,7 @@ module.exports = {
       const mapped = rawSongs.map(mapNcmSong);
       const data =
         type === "music" ? classifyAndFilterSongs(mapped, query) : mapped;
-      return {
-        isEnd: rawSongs.length < limit,
-        data,
-      };
+      return { isEnd: rawSongs.length < limit, data };
     }
 
     if (type === "album") {
@@ -470,14 +505,16 @@ module.exports = {
     return { isEnd: true, data: [] };
   },
 
-  // 2. 播放直链获取（先 org 国内版，再 xyz 公共 API + 防试听）
   async getMediaSource(musicItem, quality) {
     const vars = getUserVars();
-    const orgVersion = String(vars.orgVersion || DEFAULT_ORG_VERSION).trim();
+    const orgVersion = await resolveOrgVersion(
+      String(vars.orgVersion || "").trim()
+    );
     const blockTrial = String(vars.blockTrial || "1").trim() !== "0";
-    const br = QUALITY_MAP[quality] || "320";
+    const targetBr = QUALITY_MAP[quality] || "320";
+    const brCandidates =
+      targetBr === "999" || targetBr === "740" ? [targetBr, "320"] : [targetBr];
 
-    // 若缺少标准时长，补查一次官方时长用于精确识别 30 秒试听
     let standardDuration = musicItem.duration;
     if (!standardDuration && blockTrial) {
       try {
@@ -488,48 +525,53 @@ module.exports = {
       } catch (_) {}
     }
 
-    const params = {
-      types: "url",
-      source: musicItem.gdSource || SOURCE,
-      id: musicItem.id,
-      br,
-    };
+    const errors = [];
+    for (const br of brCandidates) {
+      const params = {
+        types: "url",
+        source: musicItem.gdSource || SOURCE,
+        id: musicItem.id,
+        br,
+      };
 
-    let lastError = null;
-    for (const route of ROUTE_ORDER) {
-      try {
-        const data =
-          route === "org"
-            ? await callOrgRoute(params, musicItem.id, orgVersion)
-            : await callXyzRoute(params);
+      for (const route of ROUTE_ORDER) {
+        try {
+          const data =
+            route === "org"
+              ? await callOrgRoute(params, musicItem.id, orgVersion)
+              : await callXyzRoute(params);
 
-        if (!data || !data.url || Number(data.br) === -1) {
-          throw new Error(`${route} 未返回有效播放链接`);
-        }
-
-        if (blockTrial) {
-          const trial = await isTrialAudio(
-            data.url,
-            data.br,
-            data.size,
-            standardDuration
-          );
-          if (trial) {
-            throw new Error(`${route} 返回了30秒试听片段，自动切换下一路线`);
+          if (!data || !data.url || Number(data.br) === -1) {
+            throw new Error(`返回空URL(br=${data && data.br})`);
           }
-        }
 
-        return { url: data.url };
-      } catch (err) {
-        lastError = err;
-        if (route === "org") orgTimeOffset = null;
+          const audioUrl = String(data.url).startsWith("//")
+            ? "https:" + data.url
+            : String(data.url);
+
+          if (blockTrial) {
+            const trial = await isTrialAudio(
+              audioUrl,
+              data.br,
+              data.size,
+              standardDuration
+            );
+            if (trial) {
+              throw new Error("检测到30秒试听片段");
+            }
+          }
+
+          return { url: audioUrl };
+        } catch (err) {
+          errors.push(`[${route}/${br}] ${err.message || err}`);
+          if (route === "org") orgTimeOffset = null;
+        }
       }
     }
 
-    throw lastError || new Error("双线均未获取到完整音频");
+    throw new Error(`播放解析失败: ${errors.join(" ; ")}`);
   },
 
-  // 3. 获取歌词（官方接口优先，GD 双线兜底）
   async getLyric(musicItem) {
     const lyricId = musicItem.lyricId || musicItem.id;
     try {
@@ -541,14 +583,13 @@ module.exports = {
       const d = res.data || {};
       const rawLrc = (d.lrc && d.lrc.lyric) || "";
       const translation = (d.tlyric && d.tlyric.lyric) || "";
-      if (rawLrc) {
-        return { rawLrc, translation };
-      }
+      if (rawLrc) return { rawLrc, translation };
     } catch (_) {}
 
-    // 兜底走 GD 双线
     const vars = getUserVars();
-    const orgVersion = String(vars.orgVersion || DEFAULT_ORG_VERSION).trim();
+    const orgVersion = await resolveOrgVersion(
+      String(vars.orgVersion || "").trim()
+    );
     const params = {
       types: "lyric",
       source: musicItem.gdSource || SOURCE,
@@ -573,7 +614,6 @@ module.exports = {
     return null;
   },
 
-  // 4. 全量官方榜单
   async getTopLists() {
     const res = await axios.get("https://music.163.com/api/toplist", {
       timeout: TIMEOUT,
@@ -593,52 +633,40 @@ module.exports = {
           ? `【${item.updateFrequency}】${item.description || ""}`
           : item.description || "",
       };
-      if (item.ToplistType) {
-        official.push(mapped);
-      } else {
-        globalAndGenre.push(mapped);
-      }
+      if (item.ToplistType) official.push(mapped);
+      else globalAndGenre.push(mapped);
     }
 
     const groups = [];
-    if (official.length) {
-      groups.push({ title: "云音乐官方榜", data: official });
-    }
+    if (official.length) groups.push({ title: "云音乐官方榜", data: official });
     if (globalAndGenre.length) {
       groups.push({ title: "分类与全球榜", data: globalAndGenre });
     }
     return groups;
   },
 
-  // 5. 榜单详情（带实时排名曲目，分页每次 50 首）
   async getTopListDetail(topListItem, page = 1) {
     const pageSize = 50;
     const detail = await fetchPlaylistDetailAll(topListItem.id);
     const start = (page - 1) * pageSize;
-    const slice = detail.musicList.slice(start, start + pageSize);
-
     return {
       isEnd: start + pageSize >= detail.musicList.length,
       topListItem: detail.sheetItem,
-      musicList: slice,
+      musicList: detail.musicList.slice(start, start + pageSize),
     };
   },
 
-  // 6. 歌单详情（用于点击搜索出的歌单）
   async getMusicSheetInfo(sheetItem, page = 1) {
     const pageSize = 50;
     const detail = await fetchPlaylistDetailAll(sheetItem.id);
     const start = (page - 1) * pageSize;
-    const slice = detail.musicList.slice(start, start + pageSize);
-
     return {
       isEnd: start + pageSize >= detail.musicList.length,
       sheetItem: detail.sheetItem,
-      musicList: slice,
+      musicList: detail.musicList.slice(start, start + pageSize),
     };
   },
 
-  // 7. 专辑详情（用于点击搜索出的专辑）
   async getAlbumInfo(albumItem) {
     const res = await axios.get(
       `https://music.163.com/api/v1/album/${encodeURIComponent(albumItem.id)}`,
@@ -658,7 +686,6 @@ module.exports = {
     };
   },
 
-  // 8. 导入歌单（支持分享文案、163cn.tv 短链、长链、纯 ID）
   async importMusicSheet(urlLike) {
     const playlistId = await resolvePlaylistId(urlLike);
     if (!playlistId) {
