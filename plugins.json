@@ -2,8 +2,8 @@
   "plugins": [
     {
       "name": "GD-网易云双线Pro",
-      "url": "https://fastly.jsdelivr.net/gh/sasjjk22/gdyinyue@main/gd-netease-pro.js",
-      "version": "1.0.1"
+      "url": "https://fastly.jsdelivr.net/gh/sasjjk22/gdyinyue@maingd-netease-v3.js",
+      "version": "1.0.3"
     }
   ]
 }
